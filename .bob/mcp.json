@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "watsonx-orchestrate": {
+      "command": "node",
+      "args": [
+        "c:\\Resume_Projects\\IBM_Watson_Course_Maker\\coursemaker\\wxo-mcp\\build\\index.js"
+      ],
+      "env": {
+        "WATSONX_API_KEY": "${env:WATSONX_API_KEY}",
+        "WATSONX_ORCHESTRATE_URL": "${env:WATSONX_ORCHESTRATE_URL}"
+      }
+    }
+  }
+}
