@@ -73,7 +73,7 @@ server.registerTool("list_agents", {
     inputSchema: z.object({}),
 }, async () => {
     try {
-        const data = await orchestrateRequest("GET", "/v1/agents");
+        const data = await orchestrateRequest("GET", "/v1/orchestrate/agents");
         return {
             content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
         };
@@ -98,7 +98,7 @@ server.registerTool("get_agent", {
     }),
 }, async ({ agent_id }) => {
     try {
-        const data = await orchestrateRequest("GET", `/v1/agents/${agent_id}`);
+        const data = await orchestrateRequest("GET", `/v1/orchestrate/agents/${agent_id}`);
         return {
             content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
         };
@@ -134,7 +134,7 @@ server.registerTool("chat_with_agent", {
         if (session_id) {
             payload.session_id = session_id;
         }
-        const data = await orchestrateRequest("POST", `/v1/agents/${agent_id}/chat`, payload);
+        const data = await orchestrateRequest("POST", `/v1/orchestrate/agents/${agent_id}/chat`, payload);
         return {
             content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
         };
@@ -159,7 +159,7 @@ server.registerTool("list_sessions", {
     }),
 }, async ({ agent_id }) => {
     try {
-        const data = await orchestrateRequest("GET", `/v1/agents/${agent_id}/sessions`);
+        const data = await orchestrateRequest("GET", `/v1/orchestrate/agents/${agent_id}/sessions`);
         return {
             content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
         };

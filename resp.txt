@@ -1,0 +1,1 @@
+{"success":false,"statusCode":400,"run_id":"138e61a8-5003-4aef-89f4-c37e49b015f0","thread_id":"0","message":"A user message must be provided in order to run a new thread","detail":"A user message must be provided in order to run a new thread"}

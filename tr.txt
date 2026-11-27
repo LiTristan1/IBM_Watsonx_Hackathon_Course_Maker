@@ -1,0 +1,1 @@
+{"thread_id":"9ea9ae19-4418-4e8f-b9ad-68471ff186d0","run_id":"49ca1a9a-63ed-4ca5-b3de-00c357164a98","task_id":"8b30936d-b98b-4d00-bb35-d8205e62e198","message_id":"8e60b320-7af5-4bc7-b821-af36114f578d","trace_id":"099f2e08521350c8a9a3ad72882c8cf4","a2a_task_id":null,"a2a_task_status":null}

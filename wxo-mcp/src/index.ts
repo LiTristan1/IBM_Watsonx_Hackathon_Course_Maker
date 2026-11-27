@@ -93,7 +93,7 @@ server.registerTool(
   },
   async () => {
     try {
-      const data = await orchestrateRequest("GET", "/v1/agents");
+      const data = await orchestrateRequest("GET", "/v1/orchestrate/agents");
       return {
         content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
       };
@@ -122,7 +122,7 @@ server.registerTool(
   },
   async ({ agent_id }) => {
     try {
-      const data = await orchestrateRequest("GET", `/v1/agents/${agent_id}`);
+      const data = await orchestrateRequest("GET", `/v1/orchestrate/agents/${agent_id}`);
       return {
         content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
       };
@@ -168,7 +168,7 @@ server.registerTool(
 
       const data = await orchestrateRequest(
         "POST",
-        `/v1/agents/${agent_id}/chat`,
+        `/v1/orchestrate/agents/${agent_id}/chat`,
         payload
       );
       return {
@@ -201,7 +201,7 @@ server.registerTool(
     try {
       const data = await orchestrateRequest(
         "GET",
-        `/v1/agents/${agent_id}/sessions`
+        `/v1/orchestrate/agents/${agent_id}/sessions`
       );
       return {
         content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
