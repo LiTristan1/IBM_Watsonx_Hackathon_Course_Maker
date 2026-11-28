@@ -29,22 +29,21 @@ export async function getIAMToken(): Promise<string> {
 }
 
 // ─── WXO Runs API ─────────────────────────────────────────────────────────────
-// Base: https://api.{region}.watson-orchestrate.cloud.ibm.com/instances/{instanceId}
-// POST /v1/orchestrate/runs  → { agent_id, message: { role, content }, thread_id? }
-// GET  /v1/orchestrate/runs/{run_id} → poll until status === "completed"
 
 function getRunsBase(): string {
   const url = process.env.WATSONX_ORCHESTRATE_URL?.replace(/\/$/, "");
   if (!url) throw new Error("WATSONX_ORCHESTRATE_URL is not set");
-  // Convert management URL to runs API base:
-  // https://api.jp-tok.watson-orchestrate.cloud.ibm.com/instances/{id}  (already correct)
-  return url.replace("api.", "api."); // already the right base
+  return url;
 }
+
+// All documented WXO run terminal statuses
+type RunStatus = "queued" | "in_progress" | "completed" | "failed" | "cancelled" | "expired" | "requires_action" | string;
 
 interface RunResponse {
   id: string;
+  run_id?: string;
   thread_id: string;
-  status: "queued" | "in_progress" | "completed" | "failed" | "cancelled";
+  status: RunStatus;
   result?: {
     data?: {
       message?: {
@@ -52,16 +51,19 @@ interface RunResponse {
       };
     };
   };
+  output?: { text?: string };
   last_error?: { message: string } | null;
 }
 
 export async function chatWithAgent(
   agentId: string,
   message: string,
-  threadId?: string
+  label = ""   // optional label for log context (e.g. subtopicId)
 ): Promise<{ response: string; threadId: string }> {
   const base = getRunsBase();
   const token = await getIAMToken();
+  const startMs = Date.now();
+  const tag = label ? `[${label}]` : `[${agentId.slice(0, 8)}]`;
 
   const headers = {
     Authorization: `Bearer ${token}`,
@@ -69,62 +71,72 @@ export async function chatWithAgent(
     Accept: "application/json",
   };
 
-  // Step 1 — Create a run
+  // Step 1 — Create a fresh run (no thread_id — always independent context)
+  console.log(`${tag} POST /v1/orchestrate/runs agentId=${agentId}`);
   const runRes = await fetch(`${base}/v1/orchestrate/runs`, {
     method: "POST",
     headers,
     body: JSON.stringify({
       agent_id: agentId,
       message: { role: "user", content: message },
-      ...(threadId ? { thread_id: threadId } : {}),
+      // Deliberately NOT passing thread_id — each call gets a fresh context
     }),
   });
 
   if (!runRes.ok) {
     const text = await runRes.text();
-    throw new Error(`Failed to create run for agent ${agentId}: ${runRes.status} ${text}`);
+    throw new Error(`${tag} Failed to create run: ${runRes.status} ${text}`);
   }
 
   const runData = await runRes.json();
   const runId: string = runData.run_id ?? runData.id;
-  const returnedThreadId: string = runData.thread_id ?? threadId ?? "";
+  const threadId: string = runData.thread_id ?? "";
+  console.log(`${tag} run created runId=${runId} threadId=${threadId} status=${runData.status}`);
 
-  // Step 2 — Poll until completed (max 90s, every 2s)
-  const POLL_INTERVAL_MS = 2000;
-  const TIMEOUT_MS = 90_000;
-  const deadline = Date.now() + TIMEOUT_MS;
+  // Step 2 — Poll with 3s interval, handle ALL terminal statuses
+  const POLL_INTERVAL_MS = 3000;
+  let pollCount = 0;
 
-  while (Date.now() < deadline) {
+  while (true) {
     await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+    pollCount++;
 
-    const pollRes = await fetch(`${base}/v1/orchestrate/runs/${runId}`, {
-      headers,
-    });
+    const pollRes = await fetch(`${base}/v1/orchestrate/runs/${runId}`, { headers });
 
     if (!pollRes.ok) {
       const text = await pollRes.text();
-      throw new Error(`Failed to poll run ${runId}: ${pollRes.status} ${text}`);
+      throw new Error(`${tag} Poll ${pollCount} failed: ${pollRes.status} ${text}`);
     }
 
     const poll = (await pollRes.json()) as RunResponse;
+    console.log(`${tag} poll #${pollCount} runId=${runId} status=${poll.status} elapsed=${Date.now() - startMs}ms`);
 
     if (poll.status === "completed") {
+      // Try multiple extraction paths for robustness
       const text =
         poll.result?.data?.message?.content?.find((c) => c.response_type === "text")?.text ??
         poll.result?.data?.message?.content?.[0]?.text ??
+        poll.output?.text ??
         "";
-      return { response: text, threadId: poll.thread_id ?? returnedThreadId };
+      console.log(`${tag} COMPLETE runId=${runId} responseLength=${text.length} elapsed=${Date.now() - startMs}ms`);
+      return { response: text, threadId: poll.thread_id ?? threadId };
     }
 
     if (poll.status === "failed" || poll.status === "cancelled") {
-      throw new Error(
-        `Run ${runId} ${poll.status}: ${poll.last_error?.message ?? "unknown error"}`
-      );
+      throw new Error(`${tag} Run ${runId} ${poll.status}: ${poll.last_error?.message ?? "unknown"}`);
     }
-    // status is "queued" or "in_progress" — keep polling
-  }
 
-  throw new Error(`Run ${runId} timed out after ${TIMEOUT_MS / 1000}s`);
+    // Handle additional terminal statuses that would otherwise loop forever
+    if (poll.status === "expired") {
+      throw new Error(`${tag} Run ${runId} expired after ${Date.now() - startMs}ms`);
+    }
+
+    if (poll.status === "requires_action") {
+      throw new Error(`${tag} Run ${runId} requires_action — agent is waiting for tool call, not supported`);
+    }
+
+    // "queued" or "in_progress" — keep polling
+  }
 }
 
 // ─── Agent IDs ───────────────────────────────────────────────────────────────

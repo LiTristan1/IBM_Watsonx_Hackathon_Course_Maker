@@ -1,27 +1,13 @@
 "use client";
 
 import { useState, useRef } from "react";
-import type { PipelineEvent, StepKey } from "@/app/api/orchestrate/route";
+import type { PipelineEvent } from "@/app/api/orchestrate/route";
 import TextbookRenderer from "@/components/TextbookRenderer";
 import QuizRenderer, { QuizPreviewCard } from "@/components/QuizRenderer";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-type StepStatus = "idle" | "running" | "done" | "error";
-
-interface PipelineState {
-  verification: StepStatus;
-  research: StepStatus;
-  author: StepStatus;
-  quiz: StepStatus;
-  scheduling: StepStatus;
-  projects: StepStatus;
-  careers: StepStatus;
-}
-
 interface Results {
-  verification?: string;
-  research?: string;
   author?: string;
   quiz?: string;
   scheduling?: string;
@@ -31,82 +17,11 @@ interface Results {
 
 type TabKey = "textbook" | "quiz" | "schedule" | "projects" | "careers";
 
-const INITIAL_PIPELINE: PipelineState = {
-  verification: "idle",
-  research: "idle",
-  author: "idle",
-  quiz: "idle",
-  scheduling: "idle",
-  projects: "idle",
-  careers: "idle",
-};
-
-// ─── Sub-components ───────────────────────────────────────────────────────────
-
-function StepIcon({ status }: { status: StepStatus }) {
-  if (status === "done")
-    return (
-      <span className="flex h-5 w-5 items-center justify-center rounded-full bg-indigo-600">
-        <svg className="h-3 w-3 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
-          <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
-        </svg>
-      </span>
-    );
-  if (status === "running")
-    return (
-      <span className="flex h-5 w-5 items-center justify-center">
-        <span className="h-4 w-4 animate-spin rounded-full border-2 border-indigo-300 border-t-indigo-600" />
-      </span>
-    );
-  if (status === "error")
-    return (
-      <span className="flex h-5 w-5 items-center justify-center rounded-full bg-red-100">
-        <svg className="h-3 w-3 text-red-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
-          <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-        </svg>
-      </span>
-    );
-  return <span className="h-5 w-5 rounded-full border-2 border-gray-200" />;
-}
-
-function AgentRow({ label, icon, status }: { label: string; icon: React.ReactNode; status: StepStatus }) {
-  return (
-    <div className={`flex items-center justify-between rounded-lg px-3 py-2 ${status === "running" ? "bg-indigo-50" : "bg-gray-50"}`}>
-      <div className="flex items-center gap-2">
-        <span className="text-indigo-500">{icon}</span>
-        <span className={`text-sm font-medium ${status === "running" ? "text-indigo-700" : "text-gray-700"}`}>{label}</span>
-      </div>
-      <StepIcon status={status} />
-    </div>
-  );
-}
-
-function ProgressBar({ pipeline }: { pipeline: PipelineState }) {
-  const steps: StepKey[] = ["verification", "research", "author", "quiz", "scheduling", "projects", "careers"];
-  const done = steps.filter((s) => pipeline[s] === "done").length;
-  const pct = Math.round((done / steps.length) * 100);
-  return (
-    <div className="mt-3">
-      <div className="mb-1 flex justify-between text-xs text-gray-500">
-        <span>Generating your course…</span>
-        <span>{pct}%</span>
-      </div>
-      <div className="h-2 w-full overflow-hidden rounded-full bg-gray-200">
-        <div
-          className="h-full rounded-full bg-indigo-600 transition-all duration-500"
-          style={{ width: `${pct}%` }}
-        />
-      </div>
-    </div>
-  );
-}
-
 // ─── Main Page ────────────────────────────────────────────────────────────────
 
 export default function Home() {
   const [topic, setTopic] = useState("");
   const [timeCommitment, setTimeCommitment] = useState("8 weeks");
-  const [pipeline, setPipeline] = useState<PipelineState>(INITIAL_PIPELINE);
   const [results, setResults] = useState<Results>({});
   const [generating, setGenerating] = useState(false);
   const [generated, setGenerated] = useState(false);
@@ -114,15 +29,16 @@ export default function Home() {
   const [activeNav, setActiveNav] = useState("Overview");
   const abortRef = useRef<AbortController | null>(null);
 
-  const [subtopicProgress, setSubtopicProgress] = useState<{ current: number; total: number; label: string } | null>(null);
-
   async function handleGenerate() {
     if (!topic.trim()) return;
+    abortRef.current?.abort();
     abortRef.current = new AbortController();
     setGenerating(true);
     setGenerated(false);
     setResults({});
-    setPipeline(INITIAL_PIPELINE);
+
+    // Buffer all results during streaming; only commit to state on "done"
+    const buffer: Results = {};
 
     try {
       const res = await fetch("/api/orchestrate", {
@@ -135,28 +51,31 @@ export default function Home() {
       if (!res.body) throw new Error("No response body");
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
-      let buffer = "";
+      let chunk = "";
 
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n\n");
-        buffer = lines.pop() ?? "";
+        chunk += decoder.decode(value, { stream: true });
+        const lines = chunk.split("\n\n");
+        chunk = lines.pop() ?? "";
         for (const line of lines) {
           if (!line.startsWith("data: ")) continue;
-          const event: PipelineEvent = JSON.parse(line.slice(6));
-          if (event.type === "step") {
-            setPipeline((p) => ({ ...p, [event.step]: event.status }));
-            if (event.step === "author" && event.status !== "running") {
-              setSubtopicProgress(null);
+          let event: PipelineEvent;
+          try { event = JSON.parse(line.slice(6)); } catch { continue; }
+
+          if (event.type === "result") {
+            // Accumulate into buffer — don't update React state yet
+            const key = event.step as keyof Results;
+            if (key in buffer || ["author", "quiz", "scheduling", "projects", "careers"].includes(key)) {
+              buffer[key] = event.content;
             }
-          } else if (event.type === "subtopic_progress") {
-            setSubtopicProgress({ current: event.current, total: event.total, label: event.label });
-          } else if (event.type === "result") {
-            setResults((r) => ({ ...r, [event.step]: event.content }));
           } else if (event.type === "done") {
+            // All 5 backend calls returned — flush everything at once
+            setResults({ ...buffer });
             setGenerated(true);
+            setGenerating(false);
+            break;
           }
         }
       }
@@ -184,8 +103,8 @@ export default function Home() {
         <div className="mx-auto flex max-w-screen-xl items-center justify-between">
           <div className="flex items-center gap-3">
             <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-600">
-              <svg className="h-5 w-5 text-white" viewBox="0 0 24 24" fill="currentColor">
-                <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" stroke="white" strokeWidth="2" fill="none" strokeLinecap="round" strokeLinejoin="round" />
+              <svg className="h-5 w-5 text-white" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" />
               </svg>
             </div>
             <span className="text-lg font-bold text-gray-900">AI Course Maker</span>
@@ -210,7 +129,7 @@ export default function Home() {
         <div className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">
           <div className="mb-4 flex items-center gap-2">
             <span className="flex h-7 w-7 items-center justify-center rounded-full bg-indigo-600 text-xs font-bold text-white">1</span>
-            <span className="font-semibold text-gray-800">Course Creation (Input)</span>
+            <span className="font-semibold text-gray-800">Course Creation</span>
           </div>
           <div className="mb-4 flex flex-col items-center gap-2">
             <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-indigo-50">
@@ -258,106 +177,52 @@ export default function Home() {
           </button>
         </div>
 
-        {/* ── Panel 2: Agent Orchestration ── */}
+        {/* ── Panel 2: Status ── */}
         <div className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">
           <div className="mb-4 flex items-center gap-2">
             <span className="flex h-7 w-7 items-center justify-center rounded-full bg-indigo-600 text-xs font-bold text-white">2</span>
-            <span className="font-semibold text-gray-800">Agent Orchestration (Generation)</span>
+            <span className="font-semibold text-gray-800">Agent Orchestration</span>
           </div>
-          <div className="mb-4 flex items-center gap-3 rounded-xl bg-indigo-50 p-3">
-            <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl bg-indigo-100">
-              <svg className="h-5 w-5 text-indigo-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09z" />
-              </svg>
-            </div>
-            <div>
-              <p className="text-sm font-semibold text-indigo-800">AI agents building your learning experience</p>
-              <p className="text-xs text-indigo-600">A team of specialized agents works together.</p>
-            </div>
-          </div>
-          <div className="flex flex-col gap-2">
-            <AgentRow
-              label="Safety Agent"
-              status={pipeline.verification}
-              icon={
-                <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.955 11.955 0 003 12c0 5.592 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z" />
-                </svg>
-              }
-            />
-            <AgentRow
-              label="Research Agent"
-              status={pipeline.research}
-              icon={
-                <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-5.197-5.197m0 0A7.5 7.5 0 105.196 15.803a7.5 7.5 0 0010.607 0z" />
-                </svg>
-              }
-            />
-            <div>
-              <AgentRow
-                label="Author Agent"
-                status={pipeline.author}
-                icon={
-                  <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L10.582 16.07a4.5 4.5 0 01-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 011.13-1.897l8.932-8.931z" />
+          <div className="flex h-full flex-col items-center justify-center gap-3 py-6 text-center">
+            {!generating && !generated && (
+              <>
+                <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-indigo-50">
+                  <svg className="h-7 w-7 text-indigo-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09z" />
                   </svg>
-                }
-              />
-              {subtopicProgress && pipeline.author === "running" && (
-                <div className="mt-1 ml-3 rounded-lg bg-indigo-50 px-3 py-1.5">
-                  <div className="mb-1 flex justify-between text-[10px] text-indigo-600">
-                    <span className="truncate max-w-[160px]">{subtopicProgress.label}</span>
-                    <span className="ml-2 flex-shrink-0 tabular-nums">{subtopicProgress.current}/{subtopicProgress.total}</span>
-                  </div>
-                  <div className="h-1 w-full overflow-hidden rounded-full bg-indigo-100">
-                    <div
-                      className="h-full rounded-full bg-indigo-500 transition-all duration-300"
-                      style={{ width: `${Math.round((subtopicProgress.current / subtopicProgress.total) * 100)}%` }}
-                    />
-                  </div>
-                  <p className="mt-1 text-[9px] text-indigo-400">Each subtopic takes ~30–90s via WXO — please wait…</p>
                 </div>
-              )}
-            </div>
-            <AgentRow
-              label="Scheduler Agent"
-              status={pipeline.scheduling}
-              icon={
-                <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M6.75 3v2.25M17.25 3v2.25M3 18.75V7.5a2.25 2.25 0 012.25-2.25h13.5A2.25 2.25 0 0121 7.5v11.25m-18 0A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75m-18 0v-7.5" />
-                </svg>
-              }
-            />
-            <AgentRow
-              label="Quiz Agent"
-              status={pipeline.quiz}
-              icon={
-                <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M9.879 7.519c1.171-1.025 3.071-1.025 4.242 0 1.172 1.025 1.172 2.687 0 3.712-.203.179-.43.326-.67.442-.745.361-1.45.999-1.45 1.827v.75M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9 5.25h.008v.008H12v-.008z" />
-                </svg>
-              }
-            />
-            <AgentRow
-              label="Project Agent"
-              status={pipeline.projects}
-              icon={
-                <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M11.42 15.17L17.25 21A2.652 2.652 0 0021 17.25l-5.877-5.877M11.42 15.17l2.496-3.03c.317-.384.74-.626 1.208-.766M11.42 15.17l-4.655 5.653a2.548 2.548 0 11-3.586-3.586l6.837-5.63m5.108-.233c.55-.164 1.163-.188 1.743-.14a4.5 4.5 0 004.486-6.336l-3.276 3.277a3.004 3.004 0 01-2.25-2.25l3.276-3.276a4.5 4.5 0 00-6.336 4.486c.091 1.076-.071 2.264-.904 2.95l-.102.085m-1.745 1.437L5.909 7.5H4.5L2.25 3.75l1.5-1.5L7.5 4.5v1.409l4.26 4.26m-1.745 1.437l1.745-1.437m6.615 8.206L15.75 15.75M4.867 19.125h.008v.008h-.008v-.008z" />
-                </svg>
-              }
-            />
-            <AgentRow
-              label="Career Agent"
-              status={pipeline.careers}
-              icon={
-                <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M20.25 14.15v4.25c0 1.094-.787 2.036-1.872 2.18-2.087.277-4.216.42-6.378.42s-4.291-.143-6.378-.42c-1.085-.144-1.872-1.086-1.872-2.18v-4.25m16.5 0a2.18 2.18 0 00.75-1.661V8.706c0-1.081-.768-2.015-1.837-2.175a48.114 48.114 0 00-3.413-.387m4.5 8.006c-.194.165-.42.295-.673.38A23.978 23.978 0 0112 15.75c-2.648 0-5.195-.429-7.577-1.22a2.016 2.016 0 01-.673-.38m0 0A2.18 2.18 0 013 12.489V8.706c0-1.081.768-2.015 1.837-2.175a48.111 48.111 0 013.413-.387m7.5 0V5.25A2.25 2.25 0 0013.5 3h-3a2.25 2.25 0 00-2.25 2.25v.894m7.5 0a48.667 48.667 0 00-7.5 0" />
-                </svg>
-              }
-            />
+                <p className="text-sm text-gray-400">AI agents will coordinate here once you generate a course.</p>
+              </>
+            )}
+            {generating && (
+              <>
+                <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-indigo-50">
+                  <svg className="h-7 w-7 animate-pulse text-indigo-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09z" />
+                  </svg>
+                </div>
+                <p className="text-sm font-medium text-indigo-700">Building your course…</p>
+                <p className="text-xs text-gray-400">This takes a couple of minutes. Results will appear all at once when ready.</p>
+              </>
+            )}
+            {generated && (
+              <>
+                <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-green-50">
+                  <svg className="h-7 w-7 text-green-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                  </svg>
+                </div>
+                <p className="text-sm font-semibold text-gray-800">Course ready!</p>
+                <p className="text-xs text-gray-500">Scroll down to explore your textbook, quiz, schedule, projects, and career paths.</p>
+                <button
+                  onClick={() => document.getElementById("results-drawer")?.scrollIntoView({ behavior: "smooth" })}
+                  className="mt-1 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+                >
+                  View results ↓
+                </button>
+              </>
+            )}
           </div>
-          {(generating || generated) && <ProgressBar pipeline={pipeline} />}
         </div>
 
         {/* ── Panel 3: Learning Dashboard ── */}
@@ -427,7 +292,7 @@ export default function Home() {
                   <path strokeLinecap="round" strokeLinejoin="round" d="M12 6.042A8.967 8.967 0 006 3.75c-1.052 0-2.062.18-3 .512v14.25A8.987 8.987 0 016 18c2.305 0 4.408.867 6 2.292m0-14.25a8.966 8.966 0 016-2.292c1.052 0 2.062.18 3 .512v14.25A8.987 8.987 0 0018 18a8.967 8.967 0 00-6 2.292m0-14.25v14.25" />
                 </svg>
               </div>
-              <p className="text-sm text-gray-400">Textbook will appear after the Author Agent completes.</p>
+              <p className="text-sm text-gray-400">Textbook will appear here once your course is ready.</p>
             </div>
           ) : (
             <>
@@ -441,7 +306,7 @@ export default function Home() {
                 <span className="rounded-lg border border-gray-200 bg-gray-50 px-2 py-1 text-xs text-gray-600">Chapter 1 ▾</span>
               </div>
               <div className="mb-3 max-h-56 overflow-y-auto">
-                <TextbookRenderer content={results.author!} />
+                <TextbookRenderer content={results.author} />
               </div>
               <div className="flex gap-2">
                 {[
@@ -470,10 +335,7 @@ export default function Home() {
           <p className="mb-3 text-xs text-gray-500">A personalized plan that adapts to your progress.</p>
           {!results.scheduling ? (
             <div className="flex flex-col items-center justify-center gap-2 py-8 text-center">
-              <StepIcon status={pipeline.scheduling} />
-              <p className="text-xs text-gray-400">
-                {pipeline.scheduling === "running" ? "Generating schedule…" : "Schedule will appear here."}
-              </p>
+              <p className="text-xs text-gray-400">Schedule will appear here once your course is ready.</p>
             </div>
           ) : (
             <>
@@ -521,10 +383,7 @@ export default function Home() {
           <p className="mb-3 text-xs text-gray-500">Check your understanding and build mastery.</p>
           {!results.quiz ? (
             <div className="flex flex-col items-center justify-center gap-2 py-8 text-center">
-              <StepIcon status={pipeline.quiz} />
-              <p className="text-xs text-gray-400">
-                {pipeline.quiz === "running" ? "Generating quiz…" : "Quiz will appear here."}
-              </p>
+              <p className="text-xs text-gray-400">Quiz will appear here once your course is ready.</p>
             </div>
           ) : (
             <QuizPreviewCard content={results.quiz} />
@@ -540,10 +399,7 @@ export default function Home() {
           <p className="mb-3 text-xs text-gray-500">Turn what you learn into career opportunities.</p>
           {!results.careers ? (
             <div className="flex flex-col items-center justify-center gap-2 py-8 text-center">
-              <StepIcon status={pipeline.careers} />
-              <p className="text-xs text-gray-400">
-                {pipeline.careers === "running" ? "Discovering careers…" : "Career suggestions will appear here."}
-              </p>
+              <p className="text-xs text-gray-400">Career suggestions will appear here once your course is ready.</p>
             </div>
           ) : (
             <>
@@ -626,9 +482,9 @@ export default function Home() {
 
       </main>
 
-      {/* ── Full Results Drawer (shown after generation) ── */}
+      {/* ── Full Results Drawer (shown only after all results arrive) ── */}
       {generated && (
-        <section className="mx-auto max-w-screen-xl px-4 pb-10">
+        <section id="results-drawer" className="mx-auto max-w-screen-xl px-4 pb-10">
           <div className="rounded-2xl border border-gray-200 bg-white shadow-sm overflow-hidden">
             <div className="flex border-b border-gray-200">
               {tabs.map((tab) => (
@@ -649,27 +505,27 @@ export default function Home() {
               {activeTab === "textbook" && (
                 results.author
                   ? <TextbookRenderer content={results.author} fullScroll />
-                  : <p className="text-sm text-gray-400">No textbook content yet.</p>
+                  : <p className="text-sm text-gray-400">No textbook content available.</p>
               )}
               {activeTab === "quiz" && (
                 results.quiz
                   ? <QuizRenderer content={results.quiz} />
-                  : <p className="text-sm text-gray-400">No quiz content yet.</p>
+                  : <p className="text-sm text-gray-400">No quiz content available.</p>
               )}
               {activeTab === "schedule" && (
                 results.scheduling
                   ? <TextbookRenderer content={results.scheduling} fullScroll />
-                  : <p className="text-sm text-gray-400">No schedule content yet.</p>
+                  : <p className="text-sm text-gray-400">No schedule content available.</p>
               )}
               {activeTab === "projects" && (
                 results.projects
                   ? <TextbookRenderer content={results.projects} fullScroll />
-                  : <p className="text-sm text-gray-400">No projects content yet.</p>
+                  : <p className="text-sm text-gray-400">No projects content available.</p>
               )}
               {activeTab === "careers" && (
                 results.careers
                   ? <TextbookRenderer content={results.careers} fullScroll />
-                  : <p className="text-sm text-gray-400">No careers content yet.</p>
+                  : <p className="text-sm text-gray-400">No careers content available.</p>
               )}
             </div>
           </div>

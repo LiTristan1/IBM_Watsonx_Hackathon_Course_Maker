@@ -271,9 +271,13 @@ export default function TextbookRenderer({ content, fullScroll = false }: Textbo
     <div className="flex flex-col h-full">
       {/* Page content */}
       <div className="flex-1 overflow-y-auto">
-        {segments.map((seg, i) => (
-          <RenderSegment key={i} seg={seg} />
-        ))}
+        {segments.length > 0 ? (
+          segments.map((seg, i) => (
+            <RenderSegment key={i} seg={seg} />
+          ))
+        ) : (
+          <pre className="whitespace-pre-wrap text-xs text-gray-500 leading-relaxed">{page || content}</pre>
+        )}
       </div>
 
       {/* Page navigation */}
