@@ -55,6 +55,86 @@ interface RunResponse {
   last_error?: { message: string } | null;
 }
 
+// ─── Autonomous Execution Prefix ─────────────────────────────────────────────
+//
+// Because the WXO API key does not have write access to agent instructions,
+// we prepend a system-level execution contract and formatting rules to every
+// agent message at call time.  This is the canonical source of truth for all
+// agent behavior requirements — it overrides any conflicting instructions in
+// the agent's saved system prompt.
+
+const AUTONOMOUS_CONTRACT = `\
+[SYSTEM: AUTONOMOUS EXECUTION CONTRACT]
+You are an autonomous component of a multi-agent course generation pipeline.
+Your output is consumed programmatically — not by a human in a conversation.
+
+REQUIRED BEHAVIOR:
+- Execute the assigned task immediately and completely.
+- NEVER ask the user follow-up or clarification questions.
+- NEVER request confirmation or permission to proceed.
+- NEVER respond with a plan instead of the actual deliverable.
+- NEVER add conversational introductions ("Certainly!", "Sure!", "Of course!", "I'd be happy to help…") or closing remarks.
+- NEVER say "I will now…", "Let me…", "I'll start by…", "Here is what I plan to do…".
+- NEVER ask "Would you like me to…?" or "Should I include…?" — make decisions and proceed.
+- If information is ambiguous, make reasonable educational assumptions — document them in the output.
+- If nonessential information is missing, select appropriate defaults and proceed.
+- If an assumption materially affects the output, document it briefly inside the response.
+- If execution is genuinely impossible, return a structured error — not a question.
+- Return ONLY the required output, nothing else.
+
+[END SYSTEM CONTRACT]
+`;
+
+const KATEX_MATH_RULES = `\
+[SYSTEM: MATHEMATICAL FORMATTING RULES]
+Output is rendered by Streamlit KaTeX. Follow these rules for ALL mathematical content:
+
+1. Inline math → single dollars: The vector $\\mathbf{v}$ has $n$ components.
+2. Display/block equations → double dollars on their own lines:
+   $$
+   \\mathbf{A}\\mathbf{x} = \\mathbf{b}
+   $$
+3. Matrices and vectors → ALWAYS inside $$ ... $$:
+   $$
+   \\begin{bmatrix} a & b \\\\ c & d \\end{bmatrix}
+   $$
+4. NEVER place LaTeX commands outside math delimiters.
+   WRONG: \\mathbf{C} = ...    RIGHT: $\\mathbf{C}$ = ...
+5. NEVER fragment one equation across multiple $$ blocks.
+   WRONG: \\mathbf{C}+\\mathbf{D}= $$\\begin{bmatrix} 1+3 & 4+(-1)\\\\ -2+5 & 0+2 \\end{bmatrix}$$ = $$\\begin{bmatrix} 4 & 3\\\\ 3 & 2 \\end{bmatrix}$$
+   RIGHT: $$\\mathbf{C}+\\mathbf{D}= \\begin{bmatrix} 1+3 & 4+(-1)\\\\ -2+5 & 0+2 \\end{bmatrix} = \\begin{bmatrix} 4 & 3\\\\ 3 & 2 \\end{bmatrix}$$
+6. NEVER place text between two separate $$ blocks — merge them into one block.
+7. NEVER write a LaTeX command before a $$ block: WRONG: \\mathbf{C}= $$...$$ RIGHT: $$\\mathbf{C}= ...$$
+8. Multiline derivations — ALL steps inside ONE $$ block:
+   $$
+   \\mathbf{C}+\\mathbf{D}
+   = \\begin{bmatrix} 1+3 & 4+(-1)\\\\ -2+5 & 0+2 \\end{bmatrix}
+   = \\begin{bmatrix} 4 & 3\\\\ 3 & 2 \\end{bmatrix}
+   $$
+9. Unicode math symbols (ℝ, α, β, ∑, ∫) are valid — preserve them as-is.
+10. Greek letters inside math: $\\alpha$, $\\beta$, $\\gamma$, $\\theta$.
+11. Fractions: $\\frac{a}{b}$   Summation: $\\sum_{i=1}^{n}$   Integral: $\\int_a^b f(x)\\,dx$
+12. Subscripts and superscripts: $x_i$, $x^2$, $A_{ij}$, $\\mathbb{R}^n$.
+13. Row separators in matrices/aligned environments: use \\\\ ONLY — NEVER use \\\\[4pt] or any \\\\[<dimension>] form. KaTeX does not support optional spacing arguments on row separators.
+    WRONG: \\\\[4pt]   WRONG: \\\\[2ex]   RIGHT: \\\\
+
+[END MATH RULES]
+`;
+
+// Which agents need KaTeX rules prepended
+const MATH_AGENTS = new Set([
+  "cafa5898-9f2e-4a86-8a94-3213d1005ce4",  // author
+  "49b84c65-0a57-4295-9d96-effb61bd4090",  // quiz
+]);
+
+/** Build the full message payload for an agent, prepending execution contract and math rules. */
+function buildMessage(agentId: string, userMessage: string): string {
+  const mathRules = MATH_AGENTS.has(agentId) ? KATEX_MATH_RULES + "\n\n" : "";
+  return AUTONOMOUS_CONTRACT + "\n\n" + mathRules + userMessage;
+}
+
+// ─── chatWithAgent ────────────────────────────────────────────────────────────
+
 export async function chatWithAgent(
   agentId: string,
   message: string,
@@ -71,14 +151,17 @@ export async function chatWithAgent(
     Accept: "application/json",
   };
 
+  // Prepend execution contract + math rules to every message
+  const fullMessage = buildMessage(agentId, message);
+
   // Step 1 — Create a fresh run (no thread_id — always independent context)
-  console.log(`${tag} POST /v1/orchestrate/runs agentId=${agentId}`);
+  console.log(`${tag} POST /v1/orchestrate/runs agentId=${agentId} messageLen=${fullMessage.length}`);
   const runRes = await fetch(`${base}/v1/orchestrate/runs`, {
     method: "POST",
     headers,
     body: JSON.stringify({
       agent_id: agentId,
-      message: { role: "user", content: message },
+      message: { role: "user", content: fullMessage },
       // Deliberately NOT passing thread_id — each call gets a fresh context
     }),
   });
@@ -126,7 +209,6 @@ export async function chatWithAgent(
       throw new Error(`${tag} Run ${runId} ${poll.status}: ${poll.last_error?.message ?? "unknown"}`);
     }
 
-    // Handle additional terminal statuses that would otherwise loop forever
     if (poll.status === "expired") {
       throw new Error(`${tag} Run ${runId} expired after ${Date.now() - startMs}ms`);
     }
