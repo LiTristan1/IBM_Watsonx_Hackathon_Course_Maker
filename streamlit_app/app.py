@@ -15,6 +15,7 @@ import json
 import logging
 import re
 import sys
+from collections import Counter
 from typing import Any
 
 import requests
@@ -241,28 +242,32 @@ def fix_latex_document(text: str) -> str:
     # Strip agent metadata tags (e.g. [STATUS: COMPLETE]) from end of sections
     text = _STATUS_TAG.sub("", text)
 
-    # Process line by line for \(…\) → $…$ conversion.
-    # This is the most common delimiter agents produce — bounded to one line
-    # prevents the catastrophic cross-paragraph consumption that dotall causes.
+    # ── 1. \( … \) → $ … $ ───────────────────────────────────────────────────
+    # First pass: same-line pairs (most common case — fast path)
     lines = text.split("\n")
     result_lines: list[str] = []
-
     for line in lines:
-        # \( … \) → $ … $  — only when both delimiters are on the same line
         if r"\(" in line and r"\)" in line:
             line = re.sub(r"\\\(\s*(.*?)\s*\\\)", r"$\1$", line)
-
-        # \displaystyle at start of inline math
         line = re.sub(r"\$\s*\\displaystyle\s+", "$", line)
         line = re.sub(r"\$\$\s*\\displaystyle\s+", "$$", line)
-
         result_lines.append(line)
-
     text = "\n".join(result_lines)
 
-    # \[ … \] → $$ … $$ — handled as a multi-line block since \[ can legitimately
-    # span a few lines. We use a non-greedy match but limit to 50 lines max
-    # by restricting to content that doesn't contain another \[.
+    # Second pass: multiline \( … \) pairs that span up to ~5 lines.
+    # The content guard [^\(]* prevents consuming across a second \( opener.
+    # re.DOTALL is safe here because the guard keeps the match short.
+    if r"\(" in text:
+        text = re.sub(
+            r"\\\(\s*((?:[^\\]|\\[^(])*?)\s*\\\)",
+            lambda m: f"${m.group(1).strip()}$",
+            text,
+            flags=re.DOTALL,
+        )
+
+    # ── 2. \[ … \] → $$ … $$ ─────────────────────────────────────────────────
+    # Non-greedy DOTALL match; content guard [^\[] prevents consuming across
+    # a second \[ opener so a single bad \[ can't eat the whole document.
     text = re.sub(
         r"\\\[\s*((?:[^\[])*?)\s*\\\]",
         lambda m: f"\n$$\n{m.group(1).strip()}\n$$\n",
@@ -273,6 +278,69 @@ def fix_latex_document(text: str) -> str:
     text = _strip_row_spacing_args(text)
 
     return text
+
+
+# ── LaTeX content validator ───────────────────────────────────────────────────
+
+def validate_latex(text: str) -> list[str]:
+    r"""
+    Validate LaTeX structure in a markdown textbook section.
+
+    Returns a list of human-readable error strings.
+    An empty list means the content passed all checks.
+
+    Checks:
+      1. Balanced $$ block delimiters (even count).
+      2. Matching \\begin{env} / \\end{env} pairs per environment name.
+      3. No \\\\[<dim>] row-spacing args (KaTeX displays them literally).
+      4. No \\( or \\) delimiters (use $...$).
+      5. No \\[ or \\] delimiters outside \\begin{array} column specs.
+    """
+    errors: list[str] = []
+
+    # 1. Balanced $$ delimiters
+    dd_count = text.count("$$")
+    if dd_count % 2 != 0:
+        errors.append(f"Unbalanced $$ delimiters: found {dd_count} (must be even)")
+
+    # 2. Matching \\begin{{env}} / \\end{{env}}
+    begin_envs = re.findall(r"\\begin\{([^}]+)\}", text)
+    end_envs   = re.findall(r"\\end\{([^}]+)\}", text)
+    bcount = Counter(begin_envs)
+    ecount = Counter(end_envs)
+    for env in sorted(set(list(bcount) + list(ecount))):
+        b = bcount[env]
+        e = ecount[env]
+        if b != e:
+            errors.append(
+                f"Unmatched \\begin{{{env}}} / \\end{{{env}}}: {b} opens vs {e} closes"
+            )
+
+    # 3. \\[<dim>] row-spacing args
+    if re.search(r"\\\\\[[\d]", text):
+        errors.append(
+            r"Contains \\[<dim>] row-spacing arg — KaTeX will display it literally (e.g. [4pt])"
+        )
+
+    # 4. \\( or \\) delimiters — look for \( or \) that are NOT \\( or \\)
+    # (\\( is a literal escaped paren in prose; \( is the LaTeX delimiter)
+    if re.search(r"(?<!\\)\\\(", text) or re.search(r"(?<!\\)\\\)", text):
+        errors.append(r"Contains \( or \) delimiters — use $...$ instead")
+
+    # 5. \\[ used as display math delimiter (not as row-spacing arg \\[dim])
+    # We detect bare \[ that is NOT preceded by another \ (i.e. not \\[)
+    # and NOT preceded by \left (i.e. not \left[)
+    # Strategy: find all occurrences of a single backslash followed by [
+    # This is \[ (display math opener) — which should not appear in KaTeX markdown
+    for match in re.finditer(r"(?<!\\)\\\[", text):
+        # Check it's not \left[ — look at the 5 chars before the \
+        start = match.start()
+        preceding = text[max(0, start - 4):start]
+        if not preceding.endswith("left"):
+            errors.append(r"Contains \[ delimiter — use $$...$$ instead")
+            break  # one error is enough
+
+    return errors
 
 
 def _log_nonascii(label: str, text: str) -> None:
@@ -295,15 +363,22 @@ def _str(val: Any, default: str = "") -> str:
     return str(val)
 
 
-def _normalize_options(raw_opts: Any, q_index: int, warnings: list) -> dict[str, str]:
+# Question types that never have multiple-choice options.
+# Mirrors OPTIONLESS_TYPES in route.ts normalizeQuizBlock().
+_OPTIONLESS_TYPES = frozenset({
+    "open_ended", "calculation", "conceptual", "short_answer", "essay",
+})
+
+
+def _normalize_options(raw_opts: Any, q_index: int, warnings: list) -> dict[str, str] | None:
     """
-    Normalize options to dict[str, str].  Handles:
+    Normalize options to dict[str, str] or None.  Handles:
       - dict  {"A": "text"}     → returned as-is (values coerced to str)
       - list  ["A. text", …]    → parsed by label prefix
-      - None / missing          → empty dict (caller may add warning)
+      - None / missing          → None (caller decides whether to warn)
     """
     if raw_opts is None:
-        return {}
+        return None
     if isinstance(raw_opts, dict):
         return {str(k): _str(v) for k, v in raw_opts.items()}
     if isinstance(raw_opts, list):
@@ -378,7 +453,7 @@ def _parse_quiz_block(raw: str, block_idx: int) -> dict | None:
             warnings.append(f"Q{qi + 1} has no prompt")
 
         opts = _normalize_options(q.get("options"), qi, warnings)
-        if not opts and q_type not in ("open_ended",):
+        if opts is None and q_type not in _OPTIONLESS_TYPES:
             warnings.append(f"Q{qi + 1} ({q_type}) has no options")
 
         raw_answer = q.get("answer")
@@ -388,7 +463,7 @@ def _parse_quiz_block(raw: str, block_idx: int) -> dict | None:
             answer = [raw_answer.strip()]
         else:
             answer = []
-            if q_type not in ("open_ended",):
+            if q_type not in _OPTIONLESS_TYPES:
                 warnings.append(f"Q{qi + 1} has no answer")
 
         questions.append({
@@ -538,57 +613,467 @@ def render_quiz(raw_content: str) -> None:
                     )
 
 
-# ── Page config ───────────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────────────────────────
+# Page config & global CSS
+# ─────────────────────────────────────────────────────────────────────────────
 
 st.set_page_config(page_title="AI Course Maker", page_icon="📚", layout="wide")
-st.title("📚 AI Course Maker")
-st.caption(
-    "Turn any learning goal into a full personalized course — "
-    "textbook, quiz, schedule, projects, and career paths."
+
+st.markdown(
+    """
+    <style>
+    /* ── Hide default Streamlit chrome ───────────────────────────────────── */
+    #MainMenu, footer, header { visibility: hidden; }
+    section[data-testid="stSidebar"] { display: none; }
+
+    /* ── Keyframes ───────────────────────────────────────────────────────── */
+    @keyframes gradientShift {
+        0%   { background-position: 0% 50%; }
+        50%  { background-position: 100% 50%; }
+        100% { background-position: 0% 50%; }
+    }
+    @keyframes fadeUp {
+        from { opacity: 0; transform: translateY(18px); }
+        to   { opacity: 1; transform: translateY(0); }
+    }
+    @keyframes fadeIn {
+        from { opacity: 0; }
+        to   { opacity: 1; }
+    }
+    @keyframes pulse {
+        0%, 100% { opacity: 1; }
+        50%       { opacity: 0.45; }
+    }
+    @keyframes spin {
+        to { transform: rotate(360deg); }
+    }
+    @keyframes stepIn {
+        from { opacity: 0; transform: translateX(-8px); }
+        to   { opacity: 1; transform: translateX(0); }
+    }
+
+    /* ── Root — animated mesh gradient background ───────────────────────── */
+    .stApp {
+        background: linear-gradient(135deg, #e8f0fe 0%, #f0f4ff 25%, #fdf4ff 50%, #fff8f0 75%, #f0f9f4 100%);
+        background-size: 400% 400%;
+        animation: gradientShift 18s ease infinite;
+        min-height: 100vh;
+    }
+
+    /* ── Global font ─────────────────────────────────────────────────────── */
+    html, body, [class*="css"] {
+        font-family: -apple-system, "Segoe UI", system-ui, sans-serif;
+        color: #1f2328;
+    }
+
+    /* ── Block container ─────────────────────────────────────────────────── */
+    .block-container {
+        padding-top: 0 !important;
+        padding-bottom: 60px !important;
+    }
+
+    /* ── Column gap ──────────────────────────────────────────────────────── */
+    div[data-testid="column"] { padding-left: 8px !important; padding-right: 8px !important; }
+
+    /* ── Card base — shared by hero and progress ─────────────────────────── */
+    .cm-card {
+        background: rgba(255,255,255,0.82);
+        backdrop-filter: blur(16px) saturate(1.4);
+        -webkit-backdrop-filter: blur(16px) saturate(1.4);
+        border: 1px solid rgba(255,255,255,0.9);
+        border-radius: 20px;
+        box-shadow:
+            0 2px 8px rgba(60,70,110,0.07),
+            0 12px 40px rgba(60,70,110,0.09);
+        animation: fadeUp 0.55s cubic-bezier(0.22,1,0.36,1) both;
+    }
+
+    /* ── Hero card top section ───────────────────────────────────────────── */
+    .hero-top {
+        padding: 52px 52px 32px 52px;
+        border-radius: 20px 20px 0 0;
+    }
+    .hero-eyebrow {
+        display: inline-block;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        color: #ffffff;
+        background: linear-gradient(90deg, #4f7cff, #a855f7);
+        border-radius: 20px;
+        padding: 4px 12px;
+        margin-bottom: 20px;
+    }
+    .hero-title {
+        font-size: 32px;
+        font-weight: 800;
+        line-height: 1.25;
+        color: #1a1f36;
+        margin-bottom: 14px;
+        letter-spacing: -0.02em;
+    }
+    .hero-sub {
+        font-size: 15px;
+        color: #5a6480;
+        line-height: 1.7;
+        margin-bottom: 0;
+    }
+
+    /* ── Hero form bottom section ────────────────────────────────────────── */
+    .hero-form {
+        padding: 20px 52px 44px 52px;
+        border-radius: 0 0 20px 20px;
+        border-top: 1px solid rgba(220,225,240,0.6);
+    }
+    /* Cancel Streamlit's default top gap on the first widget inside hero-form */
+    .hero-form > div:first-child,
+    .hero-form div[data-testid="stTextInput"]:first-of-type {
+        margin-top: 0 !important;
+        padding-top: 0 !important;
+    }
+
+    /* ── Input overrides ─────────────────────────────────────────────────── */
+    div[data-testid="stTextInput"] input,
+    div[data-testid="stSelectbox"] > div > div {
+        background: rgba(255,255,255,0.95) !important;
+        border: 1.5px solid #dde1ec !important;
+        border-radius: 10px !important;
+        color: #1a1f36 !important;
+        font-size: 15px !important;
+        padding: 11px 14px !important;
+        transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+    div[data-testid="stTextInput"] input:focus {
+        border-color: #4f7cff !important;
+        box-shadow: 0 0 0 3px rgba(79,124,255,0.14) !important;
+        outline: none !important;
+    }
+    div[data-testid="stTextInput"] label,
+    div[data-testid="stSelectbox"] label {
+        color: #5a6480 !important;
+        font-size: 13px !important;
+        font-weight: 600 !important;
+        margin-bottom: 6px !important;
+    }
+
+    /* ── Primary button ──────────────────────────────────────────────────── */
+    div.stButton > button[kind="primary"] {
+        background: linear-gradient(135deg, #4f7cff 0%, #7c3aed 100%) !important;
+        border: none !important;
+        color: #ffffff !important;
+        font-weight: 700 !important;
+        font-size: 15px !important;
+        border-radius: 10px !important;
+        padding: 12px 28px !important;
+        width: 100% !important;
+        letter-spacing: 0.01em;
+        box-shadow: 0 2px 12px rgba(79,124,255,0.3) !important;
+        transition: transform 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease !important;
+    }
+    div.stButton > button[kind="primary"]:hover:not(:disabled) {
+        transform: translateY(-1px) !important;
+        box-shadow: 0 6px 20px rgba(79,124,255,0.4) !important;
+    }
+    div.stButton > button[kind="primary"]:active:not(:disabled) {
+        transform: translateY(0px) !important;
+    }
+    div.stButton > button[kind="primary"]:disabled {
+        opacity: 0.45 !important;
+        cursor: not-allowed !important;
+        box-shadow: none !important;
+    }
+
+    /* ── Progress card ───────────────────────────────────────────────────── */
+    .progress-card {
+        padding: 44px 52px 20px 52px;
+        border-radius: 20px 20px 0 0;
+    }
+    .progress-steps {
+        padding: 4px 52px 44px 52px;
+        border-radius: 0 0 20px 20px;
+        border-top: 1px solid rgba(220,225,240,0.6);
+    }
+    .progress-title {
+        font-size: 20px;
+        font-weight: 700;
+        color: #1a1f36;
+        margin-bottom: 6px;
+        letter-spacing: -0.01em;
+    }
+    .progress-subtitle {
+        font-size: 13px;
+        color: #5a6480;
+        line-height: 1.5;
+    }
+
+    /* ── Step rows ───────────────────────────────────────────────────────── */
+    .step-row {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 13px 0;
+        border-bottom: 1px solid rgba(220,225,240,0.5);
+        font-size: 14px;
+        font-weight: 500;
+        color: #9099b2;
+        animation: stepIn 0.3s ease both;
+    }
+    .step-row:last-child { border-bottom: none; }
+    .step-row.done {
+        color: #1a7f37;
+        animation: stepIn 0.3s ease both;
+    }
+    .step-row.running {
+        color: #4f7cff;
+        animation: stepIn 0.3s ease both;
+    }
+    .step-row.error { color: #cf222e; }
+    .step-icon { font-size: 15px; min-width: 22px; }
+
+    /* Spinning loader icon for running steps */
+    .step-row.running .step-icon {
+        display: inline-block;
+        animation: spin 1s linear infinite;
+    }
+
+    /* ── Results header ──────────────────────────────────────────────────── */
+    .results-header {
+        padding: 36px 0 16px 0;
+        border-bottom: 1px solid rgba(220,225,240,0.8);
+        margin-bottom: 32px;
+        animation: fadeIn 0.4s ease both;
+    }
+    .results-title {
+        font-size: 24px;
+        font-weight: 800;
+        color: #1a1f36;
+        line-height: 1.3;
+        letter-spacing: -0.02em;
+    }
+    .results-meta {
+        font-size: 13px;
+        color: #5a6480;
+        margin-top: 6px;
+    }
+
+    /* ── Tab overrides ───────────────────────────────────────────────────── */
+    button[data-baseweb="tab"] {
+        font-size: 14px !important;
+        font-weight: 600 !important;
+        color: #9099b2 !important;
+        padding: 10px 18px !important;
+        transition: color 0.15s ease !important;
+    }
+    button[data-baseweb="tab"][aria-selected="true"] {
+        color: #1a1f36 !important;
+        border-bottom: 2px solid #4f7cff !important;
+    }
+
+    /* ── Content body ────────────────────────────────────────────────────── */
+    .content-body {
+        max-width: 800px;
+        line-height: 1.8;
+        font-size: 15px;
+        color: #2d3250;
+        animation: fadeIn 0.4s ease both;
+    }
+    .content-body h1, .content-body h2 {
+        color: #1a1f36;
+        border-bottom: 1px solid rgba(220,225,240,0.8);
+        padding-bottom: 10px;
+        margin-top: 36px;
+        margin-bottom: 16px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+    }
+    .content-body h3, .content-body h4 {
+        color: #1a1f36;
+        margin-top: 26px;
+        margin-bottom: 10px;
+    }
+    .content-body p  { margin-bottom: 16px; }
+    .content-body li { margin-bottom: 6px; }
+    .content-body code {
+        background: rgba(79,124,255,0.07);
+        border-radius: 5px;
+        padding: 2px 7px;
+        font-size: 13px;
+        color: #3b4bdb;
+    }
+    .content-body pre {
+        background: rgba(255,255,255,0.7);
+        backdrop-filter: blur(8px);
+        border: 1px solid rgba(220,225,240,0.8);
+        border-radius: 10px;
+        padding: 18px;
+        overflow-x: auto;
+    }
+
+    /* ── Expanders ───────────────────────────────────────────────────────── */
+    details[data-testid="stExpander"] {
+        background: rgba(255,255,255,0.75) !important;
+        backdrop-filter: blur(8px) !important;
+        border: 1px solid rgba(220,225,240,0.9) !important;
+        border-radius: 10px !important;
+        margin-bottom: 14px !important;
+    }
+    details[data-testid="stExpander"] summary {
+        font-size: 14px !important;
+        font-weight: 600 !important;
+        color: #1a1f36 !important;
+        padding: 13px 16px !important;
+    }
+
+    /* ── Alert banners ───────────────────────────────────────────────────── */
+    div[data-testid="stAlert"] {
+        border-radius: 10px !important;
+        font-size: 14px !important;
+        backdrop-filter: blur(8px) !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
-# ── Inputs ────────────────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────────────────────────
+# Session state: "prompt" → show landing, "generating" → show progress,
+#                "results" → show results
+# ─────────────────────────────────────────────────────────────────────────────
 
-col_topic, col_time = st.columns([3, 1])
-with col_topic:
-    topic = st.text_input(
-        "What do you want to learn?",
-        placeholder="e.g. I want to learn linear algebra for machine learning",
-    )
-with col_time:
-    time_commitment = st.selectbox(
-        "Time commitment", ["2 weeks", "4 weeks", "8 weeks"], index=2
-    )
+if "page" not in st.session_state:
+    st.session_state["page"] = "prompt"
+if "results" not in st.session_state:
+    st.session_state["results"] = {}
+if "topic" not in st.session_state:
+    st.session_state["topic"] = ""
+if "time_commitment" not in st.session_state:
+    st.session_state["time_commitment"] = "8 weeks"
 
-generate = st.button("Generate my course", type="primary", disabled=not topic.strip())
 
-# ── Generation ────────────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────────────────────────
+# PAGE 1 — Landing / prompt
+# ─────────────────────────────────────────────────────────────────────────────
 
-if generate and topic.strip():
+if st.session_state["page"] == "prompt":
+
+    # Wrap entire page in a placeholder so it can be atomically cleared
+    # before st.rerun() — prevents the button from flickering on the next page.
+    _prompt_placeholder = st.empty()
+
+    with _prompt_placeholder.container():
+        _, col_main, _ = st.columns([1, 2.4, 1])
+        with col_main:
+            # Card top — frosted glass header with gradient eyebrow
+            st.markdown(
+                """
+                <div class="cm-card hero-top">
+                    <div class="hero-eyebrow">✦ AI Course Maker</div>
+                    <div class="hero-title">What do you want to learn?</div>
+                    <div class="hero-sub">
+                        Describe your learning goal and we'll generate a full personalized course —
+                        textbook, quiz, schedule, projects, and career paths.
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            # Card bottom — form widgets sit inside a matching frosted section
+            st.markdown(
+                '<div class="cm-card hero-form" style="animation-delay:0.1s">',
+                unsafe_allow_html=True,
+            )
+
+            topic_input = st.text_input(
+                "Learning goal",
+                placeholder="e.g. I want to learn linear algebra for machine learning",
+                value=st.session_state["topic"],
+                label_visibility="collapsed",
+            )
+
+            st.markdown("<div style='height:14px'></div>", unsafe_allow_html=True)
+
+            time_col, _ = st.columns([1, 1])
+            with time_col:
+                time_input = st.selectbox(
+                    "Time commitment",
+                    ["2 weeks", "4 weeks", "8 weeks"],
+                    index=["2 weeks", "4 weeks", "8 weeks"].index(st.session_state["time_commitment"]),
+                )
+
+            st.markdown("<div style='height:22px'></div>", unsafe_allow_html=True)
+
+            can_generate = bool(topic_input.strip())
+            if st.button("Generate my course →", type="primary", disabled=not can_generate):
+                st.session_state["topic"] = topic_input.strip()
+                st.session_state["time_commitment"] = time_input
+                st.session_state["page"] = "generating"
+                st.session_state["results"] = {}
+                _prompt_placeholder.empty()   # wipe the entire prompt page instantly
+                st.rerun()
+
+            st.markdown("</div>", unsafe_allow_html=True)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PAGE 2 — Generating (progress)
+# ─────────────────────────────────────────────────────────────────────────────
+
+elif st.session_state["page"] == "generating":
+
+    topic           = st.session_state["topic"]
+    time_commitment = st.session_state["time_commitment"]
     results: dict[str, str] = {}
 
-    # ── Progress UI: rendered once, updated in-place via st.empty() slots ─────
-    st.markdown("---")
-    progress_header = st.empty()
-    progress_header.markdown("### ⏳ Building your course…")
+    # ── Progress card shell ───────────────────────────────────────────────────
+    _, col_prog, _ = st.columns([1, 2.6, 1])
+    with col_prog:
+        st.markdown(
+            f"""
+            <div class="cm-card progress-card">
+                <div class="progress-title">Building your course…</div>
+                <div class="progress-subtitle">
+                    Topic: <strong style="color:#1a1f36">{topic}</strong>
+                    &nbsp;·&nbsp; {time_commitment}
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
-    # One status slot per pipeline step
-    step_slots: dict[str, Any] = {}
-    subtopic_slot = st.empty()
-    for step_key, step_label in STEPS:
-        step_slots[step_key] = st.empty()
-        step_slots[step_key].markdown(f"⬜ {step_label}")
+        # Steps live in a connected card section below
+        st.markdown(
+            '<div class="cm-card progress-steps" style="margin-top:-4px;animation-delay:0.12s">',
+            unsafe_allow_html=True,
+        )
 
-    def set_step(key: str, status: str, detail: str = "") -> None:
-        icon = {"running": "🔄", "done": "✅", "error": "❌"}.get(status, "⬜")
-        label = STEP_LABELS.get(key, key)
-        suffix = f" — {detail}" if detail else ""
-        step_slots[key].markdown(f"{icon} {label}{suffix}")
+        # One empty slot per pipeline step
+        step_slots: dict[str, Any] = {}
+        subtopic_slot = st.empty()
+        for step_key, step_label in STEPS:
+            step_slots[step_key] = st.empty()
+            step_slots[step_key].markdown(
+                f"<div class='step-row'><span class='step-icon'>⬜</span>{step_label}</div>",
+                unsafe_allow_html=True,
+            )
+
+        def set_step(key: str, status: str, detail: str = "") -> None:
+            css = {"running": "running", "done": "done", "error": "error"}.get(status, "")
+            icon = {"running": "🔄", "done": "✅", "error": "❌"}.get(status, "⬜")
+            label = STEP_LABELS.get(key, key)
+            suffix = f" <span style='color:#8b949e;font-size:12px'>— {detail}</span>" if detail else ""
+            step_slots[key].markdown(
+                f"<div class='step-row {css}'><span class='step-icon'>{icon}</span>{label}{suffix}</div>",
+                unsafe_allow_html=True,
+            )
+
+        st.markdown("</div>", unsafe_allow_html=True)  # close .progress-steps
 
     # ── SSE streaming ─────────────────────────────────────────────────────────
     try:
         payload = {
-            "topic": topic.strip(),
+            "topic": topic,
             "timeCommitment": time_commitment,
             "selectedAgents": ["quiz", "scheduling", "projects", "careers"],
         }
@@ -598,16 +1083,13 @@ if generate and topic.strip():
             json=payload,
             stream=True,
             timeout=720,
-            # Explicitly request UTF-8; the backend sends "text/event-stream; charset=utf-8"
             headers={"Accept": "text/event-stream"},
         ) as resp:
             resp.raise_for_status()
-            # decode_unicode=True uses the charset from Content-Type (utf-8) automatically
             buf = ""
 
             for raw_chunk in resp.iter_content(chunk_size=None, decode_unicode=True):
                 buf += raw_chunk
-                # SSE events are delimited by blank lines (\n\n)
                 while "\n\n" in buf:
                     event_text, buf = buf.split("\n\n", 1)
                     for line in event_text.splitlines():
@@ -640,7 +1122,8 @@ if generate and topic.strip():
                             if total:
                                 pct = int(current / total * 100)
                                 set_step("author", "running", f"{current}/{total}")
-                                subtopic_slot.progress(pct, text=f"✍️ {label}")
+                                with col_prog:
+                                    subtopic_slot.progress(pct, text=f"✍️ {label}")
 
                         elif etype == "result":
                             step = event.get("step", "")
@@ -662,31 +1145,69 @@ if generate and topic.strip():
                             break
 
     except requests.exceptions.ConnectionError:
-        progress_header.error(
+        st.error(
             "❌ Could not connect to the backend at `localhost:3000`. "
-            "Make sure the Next.js dev server is running (`npm run dev` in the coursemaker folder)."
+            "Make sure the Next.js dev server is running (`npm run dev`)."
         )
+        if st.button("← Back"):
+            st.session_state["page"] = "prompt"
+            st.rerun()
         st.stop()
     except requests.exceptions.HTTPError as e:
-        progress_header.error(f"❌ Backend returned an error: {e}")
+        st.error(f"❌ Backend returned an error: {e}")
+        if st.button("← Back"):
+            st.session_state["page"] = "prompt"
+            st.rerun()
         st.stop()
     except Exception as e:
         log.exception("Unexpected error during generation")
-        progress_header.error(f"❌ Unexpected error: {e}")
+        st.error(f"❌ Unexpected error: {e}")
+        if st.button("← Back"):
+            st.session_state["page"] = "prompt"
+            st.rerun()
         st.stop()
 
-    # ── Clear progress UI, show results ───────────────────────────────────────
-    progress_header.empty()
-    subtopic_slot.empty()
-    for slot in step_slots.values():
-        slot.empty()
+    # Generation complete — transition to results page
+    st.session_state["results"] = results
+    st.session_state["page"] = "results"
+    st.rerun()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PAGE 3 — Results
+# ─────────────────────────────────────────────────────────────────────────────
+
+elif st.session_state["page"] == "results":
+
+    results     = st.session_state["results"]
+    topic       = st.session_state["topic"]
+    time_commit = st.session_state["time_commitment"]
 
     if not results:
         st.error("No results were returned. Check the backend logs.")
+        if st.button("← Start over"):
+            st.session_state["page"] = "prompt"
+            st.rerun()
         st.stop()
 
-    st.success("✅ Course ready!")
-    st.markdown("---")
+    # ── Header row ────────────────────────────────────────────────────────────
+    col_title, col_btn = st.columns([5, 1])
+    with col_title:
+        st.markdown(
+            f"""
+            <div class="results-header">
+                <div class="results-title">📚 {topic}</div>
+                <div class="results-meta">{time_commit} · {len(results)} section(s) generated</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with col_btn:
+        st.markdown("<div style='padding-top:32px'></div>", unsafe_allow_html=True)
+        if st.button("← New course", type="primary"):
+            st.session_state["page"] = "prompt"
+            st.session_state["results"] = {}
+            st.rerun()
 
     # ── Results tabs ──────────────────────────────────────────────────────────
     tab_meta = [
@@ -700,6 +1221,9 @@ if generate and topic.strip():
     present = [(k, label) for k, label in tab_meta if k in results]
     if not present:
         st.warning("Pipeline finished but no content was returned.")
+        if st.button("← Start over"):
+            st.session_state["page"] = "prompt"
+            st.rerun()
         st.stop()
 
     tabs = st.tabs([label for _, label in present])
@@ -712,8 +1236,17 @@ if generate and topic.strip():
             if key == "quiz":
                 render_quiz(content)
             else:
-                # Use the document-safe converter — fix_latex_document() only does
-                # line-bounded \(…\)→$…$ and \[…\]→$$…$$ conversions and strips
-                # [STATUS: COMPLETE] tags.  It never applies cross-paragraph regex
-                # that would corrupt headings, tables, or consume entire sections.
-                st.markdown(fix_latex_document(content), unsafe_allow_html=True)
+                fixed_content = fix_latex_document(content)
+                latex_issues = validate_latex(fixed_content)
+                if latex_issues:
+                    with st.expander(
+                        f"⚠️ {len(latex_issues)} LaTeX issue(s) — click to expand",
+                        expanded=False,
+                    ):
+                        st.markdown("Some equations may not render correctly:")
+                        for issue in latex_issues:
+                            st.markdown(f"- `{issue}`", unsafe_allow_html=False)
+                st.markdown(
+                    f"<div class='content-body'>{fixed_content}</div>",
+                    unsafe_allow_html=True,
+                )

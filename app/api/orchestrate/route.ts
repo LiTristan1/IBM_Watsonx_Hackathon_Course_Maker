@@ -451,6 +451,67 @@ function flattenSubtopics(research: ResearchJSON): Array<Subtopic & { chapterTit
   return all;
 }
 
+// ─── LaTeX validator ─────────────────────────────────────────────────────────
+
+/**
+ * Validate LaTeX structure in a markdown textbook section.
+ *
+ * Returns an array of human-readable error strings.
+ * An empty array means the content passed all checks.
+ *
+ * Checks performed:
+ *   1. Balanced $$ block delimiters (even count).
+ *   2. No unclosed \begin{env} without matching \end{env}.
+ *   3. No bare \\ outside any math block (single backslash row separator is KaTeX-fatal).
+ *   4. No \\[<dim>] row-spacing args (KaTeX displays "[4pt]" literally).
+ *   5. No \( or \) delimiters (not supported by KaTeX in Streamlit).
+ *   6. No \[ or \] delimiters outside of a \begin context (should be $$).
+ */
+function validateLatex(content: string): string[] {
+  const errors: string[] = [];
+
+  // ── 1. Balanced $$ delimiters ────────────────────────────────────────────
+  const ddCount = (content.match(/\$\$/g) ?? []).length;
+  if (ddCount % 2 !== 0) {
+    errors.push(`Unbalanced $$ delimiters: found ${ddCount} (must be even)`);
+  }
+
+  // ── 2. Unmatched \begin{env} / \end{env} ─────────────────────────────────
+  const begins = [...content.matchAll(/\\begin\{([^}]+)\}/g)].map(m => m[1]);
+  const ends   = [...content.matchAll(/\\end\{([^}]+)\}/g)].map(m => m[1]);
+
+  // Count per environment name
+  const beginCount: Record<string, number> = {};
+  const endCount:   Record<string, number> = {};
+  for (const e of begins) beginCount[e] = (beginCount[e] ?? 0) + 1;
+  for (const e of ends)   endCount[e]   = (endCount[e]   ?? 0) + 1;
+  for (const env of new Set([...Object.keys(beginCount), ...Object.keys(endCount)])) {
+    const b = beginCount[env] ?? 0;
+    const en = endCount[env] ?? 0;
+    if (b !== en) {
+      errors.push(`Unmatched \\begin{${env}} / \\end{${env}}: ${b} opens vs ${en} closes`);
+    }
+  }
+
+  // ── 3. \\[<dim>] row-spacing args ────────────────────────────────────────
+  if (/\\\\(\[\d)/g.test(content)) {
+    errors.push("Contains \\\\[<dim>] row-spacing arg — KaTeX will display it literally (e.g. [4pt])");
+  }
+
+  // ── 4. \( or \) delimiters ───────────────────────────────────────────────
+  if (/\\\(/.test(content) || /\\\)/.test(content)) {
+    errors.push("Contains \\( or \\) delimiters — use $...$ instead");
+  }
+
+  // ── 5. \[ or \] outside of \begin context ────────────────────────────────
+  // \[ that is NOT part of \begin{array} column spec
+  if (/(?<!\\begin\{[^}]*)\\\[(?!\s*\\begin)/.test(content)) {
+    errors.push("Contains \\[ delimiter — use $$...$$ instead");
+  }
+
+  return errors;
+}
+
 // ─── Quiz normalizer ──────────────────────────────────────────────────────────
 
 /**
@@ -531,12 +592,17 @@ function normalizeQuizBlock(raw: string, blockIndex: number): QuizBlock | null {
     // type
     const qtype = typeof qobj.type === "string" ? qobj.type : "multiple_choice";
 
+    // Question types that never have multiple-choice options
+    const OPTIONLESS_TYPES = new Set([
+      "open_ended", "calculation", "conceptual", "short_answer", "essay",
+    ]);
+
     // options normalization
     let options: Record<string, string> | null = null;
     const rawOpts = qobj.options;
     if (rawOpts === null || rawOpts === undefined) {
-      if (qtype !== "open_ended") {
-        warnings.push(`question[${qi}] options is null/missing for type "${qtype}"`);
+      if (!OPTIONLESS_TYPES.has(qtype)) {
+        warnings.push(`Q${qi} (${qtype}) has no options`);
       }
       options = null;
     } else if (typeof rawOpts === "object" && !Array.isArray(rawOpts)) {
@@ -575,7 +641,7 @@ function normalizeQuizBlock(raw: string, blockIndex: number): QuizBlock | null {
     } else if (rawAnswer !== null && rawAnswer !== undefined) {
       warnings.push(`question[${qi}] answer has unexpected type: ${typeof rawAnswer}`);
     }
-    if (answer.length === 0 && qtype !== "open_ended") {
+    if (answer.length === 0 && !OPTIONLESS_TYPES.has(qtype)) {
       warnings.push(`question[${qi}] answer is empty for type "${qtype}"`);
     }
 
@@ -750,9 +816,35 @@ export async function POST(req: NextRequest) {
             let authorSucceeded = false;
             try {
               // chatWithValidation retries up to 2 times if the agent gives a conversational response
-              const response = await chatWithValidation(AGENTS.author, authorPrompt, `author-${logId}`);
+              let response = await chatWithValidation(AGENTS.author, authorPrompt, `author-${logId}`);
               const elapsed = Date.now() - callStart;
               logRaw("author", `subtopic=${logId} elapsed=${elapsed}ms`, response);
+
+              // ── LaTeX validation with one bounded regeneration ───────────
+              const latexErrors = validateLatex(response);
+              if (latexErrors.length > 0) {
+                console.warn(`[author] subtopic=${logId} LaTeX validation failed (${latexErrors.length} issue(s)): ${latexErrors.join(" | ")}`);
+                const fixPrompt =
+                  authorPrompt +
+                  `\n\n[LATEX VALIDATION FEEDBACK]\n` +
+                  `Your previous response had the following LaTeX formatting issues that will cause broken rendering:\n` +
+                  latexErrors.map((e, i) => `${i + 1}. ${e}`).join("\n") +
+                  `\n\nRewrite the section from scratch, correcting all these issues. ` +
+                  `Follow the Mathematical Formatting Rules exactly. Return the complete section.`;
+                try {
+                  const retryResponse = await chatWithValidation(AGENTS.author, fixPrompt, `author-${logId}-fix`);
+                  const retryErrors = validateLatex(retryResponse);
+                  if (retryErrors.length < latexErrors.length) {
+                    console.log(`[author] subtopic=${logId} LaTeX retry improved: ${latexErrors.length} -> ${retryErrors.length} issues`);
+                    response = retryResponse;
+                  } else {
+                    console.warn(`[author] subtopic=${logId} LaTeX retry did not improve (${retryErrors.length} issues) — using original`);
+                  }
+                } catch (retryErr) {
+                  console.warn(`[author] subtopic=${logId} LaTeX retry failed: ${String(retryErr)} — using original`);
+                }
+              }
+
               authorContent = response;
               authorSucceeded = true;
             } catch (err) {

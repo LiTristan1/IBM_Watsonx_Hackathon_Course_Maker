@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import pytest
 
 # Import only the pure functions — do not import streamlit-dependent UI code
-from app import fix_latex, fix_latex_document, _normalize_options, _parse_quiz_block
+from app import fix_latex, fix_latex_document, _normalize_options, _parse_quiz_block, validate_latex
 
 
 # ─── fix_latex ────────────────────────────────────────────────────────────────
@@ -162,10 +162,11 @@ class TestNormalizeOptions:
         assert "B" in result
         assert len(warnings) == 2  # one warning per unlabelled item
 
-    def test_null_returns_empty_dict(self):
+    def test_null_returns_none(self):
+        """null options returns None (caller decides whether to warn based on question type)."""
         warnings: list = []
         result = _normalize_options(None, 0, warnings)
-        assert result == {}
+        assert result is None
         assert warnings == []
 
     def test_unexpected_type_returns_empty_dict_with_warning(self):
@@ -232,7 +233,8 @@ class TestParseQuizBlock:
         result = _parse_quiz_block(raw, 0)
         assert result is not None
 
-    def test_null_options_gives_empty_dict(self):
+    def test_null_options_gives_none_for_multiple_choice(self):
+        """null options on multiple_choice preserves None and generates a warning."""
         quiz = {
             "title": "T",
             "questions": [{
@@ -245,7 +247,9 @@ class TestParseQuizBlock:
         result = _parse_quiz_block(json.dumps(quiz), 0)
         assert result is not None
         q = result["questions"][0]
-        assert q["options"] == {}
+        assert q["options"] is None
+        # Must warn that multiple_choice is missing options
+        assert any("has no options" in w for w in (result.get("_warnings") or []))
         assert "_warnings" in result  # warning about missing options
 
     def test_string_answer_coerced_to_list(self):
@@ -294,6 +298,100 @@ class TestParseQuizBlock:
         for w in warnings:
             assert "options" not in w.lower() or "open_ended" in w.lower()
             assert "answer" not in w.lower() or "open_ended" in w.lower()
+
+    def test_calculation_no_options_no_warning(self):
+        """calculation type may have null options and a string answer — no spurious warning."""
+        quiz = {
+            "title": "T",
+            "questions": [{
+                "type": "calculation",
+                "prompt": "Compute the determinant of [[1,2],[3,4]].",
+                "options": None,
+                "answer": ["-2"],
+                "explanation": "det = 1*4 - 2*3 = -2",
+            }]
+        }
+        result = _parse_quiz_block(json.dumps(quiz), 0)
+        assert result is not None
+        q = result["questions"][0]
+        assert q["options"] is None
+        assert q["answer"] == ["-2"]
+        # Must NOT warn about missing options or empty answer
+        warnings = result.get("_warnings") or []
+        for w in warnings:
+            assert "has no options" not in w
+            assert "answer is empty" not in w
+
+    def test_conceptual_no_options_no_warning(self):
+        """conceptual type may have null options and a string answer — no spurious warning."""
+        quiz = {
+            "title": "T",
+            "questions": [{
+                "type": "conceptual",
+                "prompt": "What does the null space of a matrix represent?",
+                "options": None,
+                "answer": ["The set of all vectors mapped to zero by the matrix."],
+                "explanation": "By definition, null(A) = {x : Ax = 0}.",
+            }]
+        }
+        result = _parse_quiz_block(json.dumps(quiz), 0)
+        assert result is not None
+        q = result["questions"][0]
+        assert q["options"] is None
+        assert len(q["answer"]) == 1
+        warnings = result.get("_warnings") or []
+        for w in warnings:
+            assert "has no options" not in w
+            assert "answer is empty" not in w
+
+    def test_short_answer_no_options_no_warning(self):
+        """short_answer type may have null options — no spurious warning."""
+        quiz = {
+            "title": "T",
+            "questions": [{
+                "type": "short_answer",
+                "prompt": "Name the two conditions for a set of vectors to be a basis.",
+                "options": None,
+                "answer": ["Linear independence and spanning the vector space."],
+            }]
+        }
+        result = _parse_quiz_block(json.dumps(quiz), 0)
+        assert result is not None
+        warnings = result.get("_warnings") or []
+        for w in warnings:
+            assert "has no options" not in w
+
+    def test_multiple_choice_missing_options_does_warn(self):
+        """multiple_choice with null options still generates a warning."""
+        quiz = {
+            "title": "T",
+            "questions": [{
+                "type": "multiple_choice",
+                "prompt": "Pick one.",
+                "options": None,
+                "answer": ["A"],
+            }]
+        }
+        result = _parse_quiz_block(json.dumps(quiz), 0)
+        assert result is not None
+        warnings = result.get("_warnings") or []
+        assert any("has no options" in w for w in warnings)
+
+    def test_multiple_choice_empty_answer_does_warn(self):
+        """multiple_choice with empty answer generates a warning."""
+        quiz = {
+            "title": "T",
+            "questions": [{
+                "type": "multiple_choice",
+                "prompt": "Pick one.",
+                "options": {"A": "Yes", "B": "No"},
+                "answer": None,
+            }]
+        }
+        result = _parse_quiz_block(json.dumps(quiz), 0)
+        assert result is not None
+        warnings = result.get("_warnings") or []
+        assert any("has no answer" in w or "answer is empty" in w for w in warnings)
 
     def test_true_false_question(self):
         quiz = {
@@ -1903,6 +2001,22 @@ This is fundamental to understanding linear transformations in \\(\\mathbb{R}^n\
         assert r"\mathbf{A}" in result
         assert r"\(" not in result
 
+    def test_paren_multiline_converted(self):
+        r"""\\( \\) spanning multiple lines is converted to $…$ by the second pass."""
+        content = "The norm \\(\n\\|\\mathbf{v}\\|\n\\) is non-negative."
+        result = fix_latex_document(content)
+        assert r"\(" not in result
+        assert r"\)" not in result
+        assert "$" in result
+        assert r"\|\mathbf{v}\|" in result
+
+    def test_paren_multiline_validate_after_fix(self):
+        r"""After fix_latex_document, multiline \\(…\\) no longer triggers validate_latex."""
+        content = "The norm \\(\n\\|\\mathbf{v}\\|\n\\) is non-negative."
+        fixed = fix_latex_document(content)
+        errors = validate_latex(fixed)
+        assert not any(r"\(" in e for e in errors)
+
     def test_comparison_fix_latex_vs_document_on_multipage(self):
         """
         Empirically verify that fix_latex_document preserves more content than
@@ -1939,3 +2053,433 @@ This is fundamental to understanding linear transformations in \\(\\mathbb{R}^n\
 
         # No unconverted \( delimiters
         assert r"\(" not in safe
+
+
+# ─── JSON serialization / LaTeX round-trip ────────────────────────────────────
+
+class TestJsonLatexRoundTrip:
+    """
+    Regression tests verifying that JSON serialization (backend SSE) and
+    deserialization (frontend json.loads) preserve LaTeX backslashes exactly.
+
+    The pipeline:
+      1. Author agent returns plain markdown text (Python str).
+      2. Backend: json.dumps({"content": markdown_text}) → SSE wire bytes.
+      3. Frontend: json.loads(sse_data_line) → Python str (identical to step 1).
+      4. fix_latex_document() applied → Streamlit renders via KaTeX.
+
+    Key invariant: json.dumps / json.loads is LOSSLESS for all backslash content.
+    """
+
+    def _round_trip(self, text: str) -> str:
+        """Simulate the SSE JSON round-trip: dumps → loads."""
+        wire = json.dumps({"content": text})
+        return json.loads(wire)["content"]
+
+    def test_single_backslash_preserved(self):
+        """A single backslash in a string survives JSON round-trip."""
+        s = r"\alpha"
+        assert self._round_trip(s) == s
+
+    def test_double_backslash_preserved(self):
+        r"""A matrix row separator \\ survives JSON round-trip."""
+        s = r"\\begin{bmatrix} 1 \\ 2 \end{bmatrix}"
+        assert self._round_trip(s) == s
+
+    def test_inline_math_roundtrip(self):
+        s = r"The vector $\mathbf{v} \in \mathbb{R}^n$ has $n$ components."
+        assert self._round_trip(s) == s
+
+    def test_display_math_multiline_roundtrip(self):
+        s = "$$\n\\begin{bmatrix}\n1 \\\\\n2 \\\\\n3\n\\end{bmatrix}\n$$"
+        assert self._round_trip(s) == s
+
+    def test_augmented_matrix_roundtrip(self):
+        s = (
+            "$$\n"
+            "\\left[\\begin{array}{cc|c}\n"
+            "1 & 0 & 5 \\\\\n"
+            "0 & 1 & 3\n"
+            "\\end{array}\\right]\n"
+            "$$"
+        )
+        assert self._round_trip(s) == s
+
+    def test_fraction_roundtrip(self):
+        s = r"The fraction $\frac{a}{b}$ and display $$\dfrac{x^2}{y^2}$$."
+        assert self._round_trip(s) == s
+
+    def test_summation_roundtrip(self):
+        s = r"$$\sum_{i=1}^{n} x_i = \frac{n(n+1)}{2}$$"
+        assert self._round_trip(s) == s
+
+    def test_unicode_math_symbols_roundtrip(self):
+        s = "The set ℝ contains all real numbers α, β, γ with ∑ and ∫."
+        assert self._round_trip(s) == s
+
+    def test_full_textbook_section_roundtrip(self):
+        """A realistic multi-paragraph textbook section survives round-trip."""
+        section = (
+            "## Column Vectors\n\n"
+            "A column vector $\\mathbf{v} \\in \\mathbb{R}^3$ is:\n\n"
+            "$$\n"
+            "\\mathbf{v} = \\begin{bmatrix} v_1 \\\\ v_2 \\\\ v_3 \\end{bmatrix}\n"
+            "$$\n\n"
+            "Scalar multiplication:\n\n"
+            "$$\n"
+            "4\\mathbf{a} =\n"
+            "\\begin{bmatrix} 4 \\cdot 2 \\\\ 4 \\cdot (-3) \\\\ 4 \\cdot 5 \\end{bmatrix}\n"
+            "= \\begin{bmatrix} 8 \\\\ -12 \\\\ 20 \\end{bmatrix}\n"
+            "$$\n"
+        )
+        assert self._round_trip(section) == section
+
+    def test_quiz_json_block_roundtrip(self):
+        """Quiz JSON with LaTeX in prompts/options survives double-serialization."""
+        quiz = {
+            "title": "Matrix Quiz",
+            "questions": [{
+                "type": "multiple_choice",
+                "prompt": r"Which vector equals $\begin{bmatrix} 1 \\ 2 \end{bmatrix}$?",
+                "options": {
+                    "A": r"$\begin{bmatrix} 1 \\ 2 \end{bmatrix}$",
+                    "B": r"$\begin{bmatrix} 2 \\ 1 \end{bmatrix}$",
+                },
+                "answer": ["A"],
+                "explanation": "The first component is 1.",
+            }]
+        }
+        # Simulate backend: JSON.stringify(block, null, 2) in JS = json.dumps(..., indent=2)
+        wire = json.dumps(quiz, indent=2)
+        recovered = json.loads(wire)
+        assert recovered["questions"][0]["prompt"] == quiz["questions"][0]["prompt"]
+        assert recovered["questions"][0]["options"]["A"] == quiz["questions"][0]["options"]["A"]
+
+    def test_newlines_in_math_preserved(self):
+        """Newlines inside $$ blocks must survive the round-trip unchanged."""
+        s = "$$\n\\begin{bmatrix}\na & b \\\\\nc & d\n\\end{bmatrix}\n$$"
+        assert self._round_trip(s) == s
+
+    def test_multiple_equations_in_paragraph(self):
+        s = (
+            "Let $A$ and $B$ be matrices. Then $A + B = C$ where:\n\n"
+            "$$\\mathbf{C} = \\begin{bmatrix} 4 & 3 \\\\ 3 & 2 \\end{bmatrix}$$\n\n"
+            "And the transpose is $\\mathbf{C}^T$."
+        )
+        assert self._round_trip(s) == s
+
+
+# ─── validate_latex ───────────────────────────────────────────────────────────
+
+class TestValidateLatex:
+    """Tests for the validate_latex() function."""
+
+    def test_valid_content_no_errors(self):
+        content = (
+            "## Vectors\n\n"
+            "A vector $\\mathbf{v}$ has components.\n\n"
+            "$$\n\\begin{bmatrix} 1 \\\\ 2 \\\\ 3 \\end{bmatrix}\n$$\n"
+        )
+        assert validate_latex(content) == []
+
+    def test_unbalanced_double_dollar(self):
+        # Three $$ tokens = odd count
+        content = "$$\\mathbf{A}$$ and then $$\\mathbf{B}"
+        errors = validate_latex(content)
+        assert any("Unbalanced" in e and "$$" in e for e in errors)
+
+    def test_mismatched_begin_end(self):
+        content = "$$\\begin{bmatrix} 1 \\\\ 2 \\end{pmatrix}$$"
+        errors = validate_latex(content)
+        assert any("bmatrix" in e for e in errors)
+        assert any("pmatrix" in e for e in errors)
+
+    def test_matched_environments_no_error(self):
+        content = "$$\\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}$$"
+        assert validate_latex(content) == []
+
+    def test_row_spacing_arg_detected(self):
+        content = "$$\\begin{bmatrix} a \\\\[4pt] b \\end{bmatrix}$$"
+        errors = validate_latex(content)
+        assert any("[4pt]" in e or "row-spacing" in e.lower() for e in errors)
+
+    def test_paren_delimiter_detected(self):
+        content = r"The vector \(\mathbf{v}\) has components."
+        errors = validate_latex(content)
+        assert any(r"\(" in e for e in errors)
+
+    def test_bracket_delimiter_detected(self):
+        content = "Display math: \\[\n\\mathbf{A}\n\\]"
+        errors = validate_latex(content)
+        assert any(r"\[" in e for e in errors)
+
+    def test_array_column_spec_bracket_not_flagged(self):
+        # \begin{array}{cc|c} contains [ in column spec — must NOT be flagged
+        content = (
+            "$$\n"
+            "\\left[\\begin{array}{cc|c}\n"
+            "1 & 0 & 5 \\\\\n"
+            "0 & 1 & 3\n"
+            "\\end{array}\\right]\n"
+            "$$"
+        )
+        errors = validate_latex(content)
+        # No delimiter errors (the [] here are literal bracket characters, not \[)
+        assert not any(r"\[" in e for e in errors)
+
+    def test_multiple_errors_returned(self):
+        content = (
+            "\\(inline\\) and $$open block\n"
+            "also \\begin{bmatrix} no close"
+        )
+        errors = validate_latex(content)
+        assert len(errors) >= 2
+
+    def test_empty_content_no_errors(self):
+        assert validate_latex("") == []
+
+    def test_pure_prose_no_errors(self):
+        prose = (
+            "This section covers vectors and matrices. "
+            "We will study eigenvalues and eigenvectors."
+        )
+        assert validate_latex(prose) == []
+
+    def test_valid_multiline_matrix_no_errors(self):
+        content = (
+            "$$\n"
+            "4\\mathbf{a} =\n"
+            "\\begin{bmatrix}\n"
+            "4 \\cdot 2 \\\\\n"
+            "4 \\cdot (-3) \\\\\n"
+            "4 \\cdot 5\n"
+            "\\end{bmatrix}\n"
+            "=\n"
+            "\\begin{bmatrix}\n"
+            "8 \\\\\n"
+            "-12 \\\\\n"
+            "20\n"
+            "\\end{bmatrix}\n"
+            "$$"
+        )
+        assert validate_latex(content) == []
+
+    def test_aligned_environment_valid(self):
+        content = (
+            "$$\n"
+            "\\begin{aligned}\n"
+            "x &= 1 \\\\\n"
+            "y &= 2\n"
+            "\\end{aligned}\n"
+            "$$"
+        )
+        assert validate_latex(content) == []
+
+    def test_multiple_valid_equations_no_errors(self):
+        content = (
+            "## Section\n\n"
+            "First: $$\\mathbf{A} = \\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}$$\n\n"
+            "Second: $$\\mathbf{B}^T = \\mathbf{B}$$\n\n"
+            "Inline $x + y = z$.\n"
+        )
+        assert validate_latex(content) == []
+
+
+# ─── Mocked agent response pipeline ──────────────────────────────────────────
+
+class TestMockedAgentPipeline:
+    """
+    Tests that simulate a full author→parse→render pipeline using mocked
+    agent responses, without consuming API tokens.
+    """
+
+    def _simulate_sse_pipeline(self, raw_markdown: str) -> str:
+        """
+        Simulate: agent returns raw_markdown → backend sends via JSON SSE →
+        frontend json.loads → fix_latex_document applied.
+        """
+        # Backend: json.dumps (JS JSON.stringify equivalent)
+        wire = json.dumps({"content": raw_markdown})
+        # Frontend: json.loads
+        content = json.loads(wire)["content"]
+        # Streamlit render: fix_latex_document
+        return fix_latex_document(content)
+
+    def test_correct_format_passthrough(self):
+        """Correctly-formatted markdown passes through the pipeline unchanged."""
+        md = (
+            "## Linear Independence\n\n"
+            "Vectors $\\mathbf{v}_1, \\mathbf{v}_2$ are linearly independent if:\n\n"
+            "$$\n"
+            "c_1 \\mathbf{v}_1 + c_2 \\mathbf{v}_2 = \\mathbf{0} "
+            "\\implies c_1 = c_2 = 0\n"
+            "$$\n"
+        )
+        result = self._simulate_sse_pipeline(md)
+        assert "## Linear Independence" in result
+        assert r"\mathbf{v}_1" in result
+        assert "$$" in result
+
+    def test_paren_delimiters_fixed_in_pipeline(self):
+        """Agent using \\( \\) has them converted to $...$ through the pipeline."""
+        md = r"The vector \(\mathbf{v}\) has magnitude \(\|\mathbf{v}\|\)."
+        result = self._simulate_sse_pipeline(md)
+        assert r"\(" not in result
+        assert "$" in result
+
+    def test_bracket_delimiters_fixed_in_pipeline(self):
+        """Agent using \\[ \\] has them converted to $$...$$ through the pipeline."""
+        md = "The equation is:\n\\[\n\\mathbf{Ax} = \\mathbf{b}\n\\]"
+        result = self._simulate_sse_pipeline(md)
+        assert r"\[" not in result
+        assert "$$" in result
+
+    def test_row_spacing_fixed_in_pipeline(self):
+        """\\\\[4pt] in agent output is stripped by the pipeline."""
+        md = "$$\\begin{bmatrix} \\frac{1}{2} \\\\[4pt] -\\frac{1}{5} \\end{bmatrix}$$"
+        result = self._simulate_sse_pipeline(md)
+        assert "[4pt]" not in result
+        assert r"\frac{1}{2}" in result
+
+    def test_unicode_preserved_in_pipeline(self):
+        """Unicode math symbols survive the full pipeline unchanged."""
+        md = "The set ℝ contains α, β, γ. The norm is ‖v‖."
+        result = self._simulate_sse_pipeline(md)
+        assert "ℝ" in result
+        assert "α" in result
+        assert "γ" in result
+
+    def test_multiline_matrix_pipeline(self):
+        """A realistic multiline matrix survives the pipeline with correct $$."""
+        md = (
+            "## Scalar Multiplication\n\n"
+            "$$\n"
+            "4\\mathbf{a} =\n"
+            "\\begin{bmatrix}\n"
+            "8 \\\\\n"
+            "-12 \\\\\n"
+            "20\n"
+            "\\end{bmatrix}\n"
+            "$$\n"
+        )
+        result = self._simulate_sse_pipeline(md)
+        assert "$$" in result
+        assert r"\begin{bmatrix}" in result
+        assert r"\end{bmatrix}" in result
+
+    def test_augmented_matrix_pipeline(self):
+        """Augmented matrix syntax survives the pipeline intact."""
+        md = (
+            "$$\n"
+            "\\left[\\begin{array}{cc|c}\n"
+            "1 & 0 & 5 \\\\\n"
+            "0 & 1 & 3\n"
+            "\\end{array}\\right]\n"
+            "$$"
+        )
+        result = self._simulate_sse_pipeline(md)
+        assert r"\begin{array}" in result
+        assert r"\end{array}" in result
+        assert "|" in result
+
+    def test_markdown_table_with_math_pipeline(self):
+        """A markdown table containing inline math survives the pipeline."""
+        md = (
+            "| Property | Formula |\n"
+            "|---|---|\n"
+            "| Length | $\\|\\mathbf{v}\\|$ |\n"
+            "| Dot product | $\\mathbf{u} \\cdot \\mathbf{v}$ |\n"
+        )
+        result = self._simulate_sse_pipeline(md)
+        assert "| Property |" in result
+        assert r"\mathbf{v}" in result
+
+    def test_malformed_paren_delimiter_pipeline(self):
+        """Agent returning \\( \\) on same line is fixed and content preserved."""
+        md = r"We have \(x^2 + y^2 = r^2\) by Pythagoras."
+        result = self._simulate_sse_pipeline(md)
+        assert r"\(" not in result
+        assert "x^2 + y^2 = r^2" in result
+
+    def test_status_tag_stripped_in_pipeline(self):
+        """[STATUS: COMPLETE] tags from agents are stripped before rendering."""
+        md = "## Done\n\nSome content.\n[STATUS: COMPLETE]"
+        result = self._simulate_sse_pipeline(md)
+        assert "[STATUS: COMPLETE]" not in result
+        assert "Some content." in result
+
+    def test_multiple_sections_pipeline(self):
+        """Multiple textbook sections joined by --- separator all survive."""
+        s1 = (
+            "## Vectors\n\n"
+            "A vector $\\mathbf{v}$ is an ordered tuple.\n\n"
+            "$$\\mathbf{v} = \\begin{bmatrix} 1 \\\\ 2 \\end{bmatrix}$$\n"
+        )
+        s2 = (
+            "## Matrices\n\n"
+            "A matrix $\\mathbf{A}$ is a rectangular array.\n\n"
+            "$$\\mathbf{A} = \\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}$$\n"
+        )
+        combined = s1 + "\n\n---\n\n" + s2
+        result = self._simulate_sse_pipeline(combined)
+        assert "## Vectors" in result
+        assert "## Matrices" in result
+        assert result.count("$$") >= 4
+
+    def test_fractions_pipeline(self):
+        md = r"$$\frac{d}{dx}\left(\frac{x^2}{2}\right) = x$$"
+        result = self._simulate_sse_pipeline(md)
+        assert r"\frac" in result
+        assert "$$" in result
+
+    def test_summation_pipeline(self):
+        md = r"The sum $\sum_{i=1}^{n} i = \frac{n(n+1)}{2}$ is well-known."
+        result = self._simulate_sse_pipeline(md)
+        assert r"\sum" in result
+
+    def test_greek_letters_pipeline(self):
+        md = r"The eigenvalue $\lambda$ satisfies $\det(\mathbf{A} - \lambda \mathbf{I}) = 0$."
+        result = self._simulate_sse_pipeline(md)
+        assert r"\lambda" in result
+        assert r"\det" in result
+
+
+# ─── validate_latex integration with fix_latex_document ───────────────────────
+
+class TestValidateAfterFix:
+    """
+    After fix_latex_document() is applied, the result should pass validate_latex().
+    These are integration-style tests ensuring the two functions work together.
+    """
+
+    def _fix_then_validate(self, text: str) -> list[str]:
+        fixed = fix_latex_document(text)
+        return validate_latex(fixed)
+
+    def test_bracket_delimiters_fixed_then_valid(self):
+        """\\[ \\] is converted to $$ by fix_latex_document → passes validate."""
+        content = "\\[\n\\begin{bmatrix} 1 \\\\ 2 \\end{bmatrix}\n\\]"
+        errors = self._fix_then_validate(content)
+        assert not any(r"\[" in e for e in errors)
+
+    def test_paren_delimiters_fixed_then_valid(self):
+        """\\( \\) on same line converted to $ → passes validate."""
+        content = r"The vector \(\mathbf{v}\) has norm \(\|\mathbf{v}\|\)."
+        errors = self._fix_then_validate(content)
+        assert not any(r"\(" in e for e in errors)
+
+    def test_row_spacing_fixed_then_valid(self):
+        """\\[4pt] stripped by fix_latex_document → passes validate."""
+        content = "$$\\begin{bmatrix} a \\\\[4pt] b \\end{bmatrix}$$"
+        errors = self._fix_then_validate(content)
+        assert not any("[4pt]" in e or "row-spacing" in e.lower() for e in errors)
+
+    def test_already_valid_still_valid(self):
+        """Already-correct content validates both before and after fix."""
+        content = (
+            "## Title\n\n"
+            "Inline $x + y$.\n\n"
+            "$$\n\\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}\n$$\n"
+        )
+        assert validate_latex(content) == []
+        assert self._fix_then_validate(content) == []
